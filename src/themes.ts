@@ -218,8 +218,21 @@ function validateThemeJson(value: unknown, filePath: string): ThemeJson {
   return parsed as ThemeJson;
 }
 
+const BASE_BODY_FONT_SIZE_PX = 16;
+
+function setCssProperty(style: string, property: string, value: string): string {
+  const propertyPattern = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*[^;]*;?`, "giu");
+  const normalized = style
+    .replace(propertyPattern, (match) => match.startsWith(";") ? ";" : "")
+    .replace(/;;+/gu, ";")
+    .trim()
+    .replace(/;$/, "");
+  return `${normalized}${normalized ? "; " : ""}${property}: ${value};`;
+}
+
 function normalizeArticleStyle(style: string): string {
-  return `max-width: 680px; width: 100%; margin: 0 auto; box-sizing: border-box; overflow-wrap: break-word; ${style} padding-left: 18px; padding-right: 18px;`;
+  const bodyStyle = setCssProperty(style, "font-size", `${BASE_BODY_FONT_SIZE_PX}px`);
+  return `max-width: 680px; width: 100%; margin: 0 auto; box-sizing: border-box; overflow-wrap: break-word; ${bodyStyle} padding-left: 18px; padding-right: 18px;`;
 }
 
 function hasCssProperty(style: string, property: string): boolean {
@@ -246,7 +259,7 @@ function adaptTheme(theme: ThemeJson): Theme {
     h1: styles.h1,
     h2: styles.h2,
     h3: styles.h3,
-    p: styles.p,
+    p: setCssProperty(styles.p, "font-size", `${BASE_BODY_FONT_SIZE_PX}px`),
     ul: styles.ul,
     ol: styles.ol,
     li: styles.li,

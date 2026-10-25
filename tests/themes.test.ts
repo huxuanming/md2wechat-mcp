@@ -132,6 +132,27 @@ describe("theme registry", () => {
     }
   });
 
+  it("keeps every theme body and paragraph at a 16px baseline", () => {
+    for (const metadata of THEME_METADATA) {
+      for (const preset of ["small", "medium", "large"] as const) {
+        const theme = resolveTheme(metadata.name, preset);
+        const expected = preset === "small" ? "14.4px" : preset === "large" ? "17.6px" : "16px";
+        expect(theme.article, `${metadata.name} article ${preset}`).toContain(`font-size: ${expected};`);
+        expect(theme.p, `${metadata.name} paragraph ${preset}`).toContain(`font-size: ${expected};`);
+      }
+    }
+  });
+
+  it("normalizes the paragraph style without duplicating font-size declarations", () => {
+    for (const metadata of THEME_METADATA) {
+      const theme = resolveTheme(metadata.name);
+      const fontSizeDeclarations = theme.p.match(/(?:^|;)\s*font-size\s*:/giu) ?? [];
+      expect(theme.article).not.toMatch(/(?:^|;)\s*font-size:\s*15(?:\.5)?px;/iu);
+      expect(theme.p).not.toMatch(/(?:^|;)\s*font-size:\s*15(?:\.5)?px;/iu);
+      expect(fontSizeDeclarations, metadata.name).toHaveLength(1);
+    }
+  });
+
   it("adds safe horizontal padding and complete classic code typography", () => {
     for (const metadata of THEME_METADATA) {
       expect(resolveTheme(metadata.name).article).toContain("padding-left: 18px; padding-right: 18px;");
@@ -147,7 +168,7 @@ describe("theme registry", () => {
   it("enforces readable minimum sizes for the small preset", () => {
     expect(resolveTheme("magazine-grid", "small").h2).toContain("font-size: 14px");
     expect(resolveTheme("minimal-bw", "small").h2).toContain("font-size: 14px");
-    expect(resolveTheme("minimal-mono", "small").article).toContain("font-size: 14px");
+    expect(resolveTheme("minimal-mono", "small").article).toContain("font-size: 14.4px");
     expect(resolveTheme("refined-blue", "small").pre).toContain("font-size: 12px");
   });
 
