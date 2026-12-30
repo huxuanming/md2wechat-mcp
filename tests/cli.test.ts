@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -55,6 +55,24 @@ describe("cli", () => {
       const proc = runCli([input, "--font-size-preset", "huge"]);
       expect(proc.status).toBe(1);
       expect(proc.stderr).toContain("Invalid font size preset: huge");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes relative local image sources", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "wechat-md-cli-"));
+    const input = join(tempDir, "input.md");
+    writeFileSync(input, "![local](images/photo.png)\n", "utf8");
+
+    try {
+      const proc = runCli([input]);
+      expect(proc.status).toBe(0);
+      expect(proc.stdout).toContain("Output:");
+      const outputPath = proc.stdout.match(/Output: (.+)\n/)?.[1];
+      expect(outputPath).toBeTruthy();
+      const html = outputPath ? readFileSync(outputPath, "utf8") : "";
+      expect(html).toContain(`file://${join(tempDir, "images/photo.png")}`);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

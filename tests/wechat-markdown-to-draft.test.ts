@@ -117,6 +117,21 @@ describe("wechat_markdown_to_draft", () => {
     expect(html).toContain("inline.jpg");
   });
 
+  it("returns a warning when the automatic first-image cover upload fails", async () => {
+    apiMocks.uploadImage.mockResolvedValue({ url: "https://cdn.example.com/inline.jpg" });
+    apiMocks.addMaterial.mockRejectedValue(new Error("material limit reached"));
+    apiMocks.draftAdd.mockResolvedValue({ media_id: "draft-cover-warning" });
+
+    const result = await handleToolCall("wechat_markdown_to_draft", {
+      access_token: "token",
+      article_title: "My Article",
+      markdown: "![cover](./cover.jpg)\n\n正文"
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect((result.meta as { warning?: string }).warning).toContain("material limit reached");
+  });
+
   it("does not upload markdown image syntax inside fenced code blocks", async () => {
     apiMocks.uploadImage.mockResolvedValue({ url: "https://cdn.example.com/inline.jpg" });
     apiMocks.draftAdd.mockResolvedValue({ media_id: "draft_4" });

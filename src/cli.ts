@@ -6,6 +6,7 @@ import { Command } from "commander";
 import { parseMarkdown } from "./markdown.js";
 import { saveHtmlCache } from "./cache.js";
 import { THEME_NAMES } from "./themes.js";
+import { rewriteLocalMarkdownImageSources } from "./tools.js";
 
 function validateTheme(theme: string): string {
   if (THEME_NAMES.includes(theme)) {
@@ -43,7 +44,8 @@ export async function main(argv: string[] = process.argv): Promise<number> {
   const theme = validateTheme(opts.theme);
   const fontSizePreset = validateFontSizePreset(opts.fontSizePreset);
 
-  const html = parseMarkdown(markdown, theme, opts.title, fontSizePreset);
+  const normalizedMarkdown = rewriteLocalMarkdownImageSources(markdown, dirname(inputPath));
+  const html = parseMarkdown(normalizedMarkdown, theme, opts.title, fontSizePreset);
 
   let outputPath: string;
   if (opts.out) {

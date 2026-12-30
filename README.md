@@ -4,7 +4,7 @@
 - `convert_markdown_to_wechat_html`: 把 Markdown 转成可用于公众号排版流程的内联样式 HTML。
 - `list_wechat_themes`: 返回可用主题。
 - `open_wechat_html_in_browser`: 打开转换后的缓存 HTML（`cacheHtmlPath` 必须来自 `convert_markdown_to_wechat_html` 返回值）。
-- `wechat_get_access_token`: 获取公众号接口调用凭证（读取环境变量）。
+- `wechat_get_access_token`: 检查并获取公众号接口调用凭证。普通工具调用会自动复用服务内缓存的 token。
 - `wechat_upload_image`: 上传“文章内图片”并返回 URL（不占素材库配额）。
 - `wechat_add_material`: 上传永久素材（`image | voice | video | thumb`）。
 - `wechat_draft_add`: 新增草稿。
@@ -18,7 +18,20 @@
 转换成功后会自动缓存一份 HTML 到：
 - `./.cache/wechat-mcp/`
 
+服务会从 `WECHAT_APPID` 和 `WECHAT_APPSECRET` 自动获取并缓存 `access_token`，调用图片上传和草稿管理工具时可以省略 `access_token`。显式传入 token 仍然兼容旧调用方式。
+
+缓存默认保留最近 100 个文件，文件超过 7 天会自动删除。可以通过以下环境变量调整：
+- `WECHAT_MCP_CACHE_DIR`：指定缓存目录，目录不可写时直接报错。
+- `WECHAT_MCP_CACHE_MAX_FILES`：缓存文件数量上限，默认 `100`。
+- `WECHAT_MCP_CACHE_MAX_AGE_MS`：缓存最长保留时间，默认 7 天。
+- `WECHAT_MCP_MAX_INLINE_IMAGE_BYTES`：文章内图片大小上限，默认 1 MiB。
+- `WECHAT_MCP_MAX_MATERIAL_BYTES`：永久素材大小上限，默认 100 MiB。
+
+缓存文件只允许当前用户读写。文章内容可能包含隐私信息，请避免把缓存目录放在共享目录。
+
 ## 运行
+
+运行环境要求 Node.js `20.10.0` 或更高版本。
 
 开发：
 ```bash
@@ -107,6 +120,7 @@ open theme-gallery.html   # macOS
 输出：
 - `content[0].text`：HTML 字符串（`<article>...</article>`）
 - `content[1].text`：可见元信息文本（含 `cacheHtmlPath=...`）
+- `structuredContent.html` 和 `structuredContent.cacheHtmlPath`：支持结构化输出的 MCP 客户端可直接读取
 - `meta.cacheHtmlPath` 返回缓存文件路径（后续 `open_wechat_html_in_browser.cacheHtmlPath` 必须使用这个字段）
 - 兼容说明：若客户端不展示 `meta`，从 `content[1].text` 解析 `cacheHtmlPath=...`
 
@@ -126,7 +140,7 @@ open theme-gallery.html   # macOS
 对应官方接口：`POST /cgi-bin/material/add_material`
 
 输入：
-- `access_token` (string, required)
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
 - `type` (string, required): `image | voice | video | thumb`
 - `file_path` (string, required): 本地文件绝对路径
 - `title` (string, optional): `type=video` 时必填
@@ -137,22 +151,23 @@ open theme-gallery.html   # macOS
 - `url` (string, optional): 仅 `image` 类型返回
 
 ### 5) `wechat_get_access_token`
-输入：空对象
+输入：
+- `include_token` (boolean, optional, default `false`): 只有外部程序确实需要原始 token 时才设为 `true`
 
 依赖环境变量：
 - `WECHAT_APPID`
 - `WECHAT_APPSECRET`
 
 输出：
-- `access_token`
-- `expires_in`
+- 默认返回 `expires_in`、`cached` 和 `configured`，避免把原始 token 放进模型上下文
+- `include_token=true` 时额外返回 `access_token`
 
 ### 6) `wechat_upload_image`
 对应官方接口：`POST /cgi-bin/media/uploadimg`
 
 输入：
-- `access_token` (string, required)
-- `file_path` (string, required): 本地图片路径，仅支持 `jpg/jpeg/png`
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
+- `file_path` (string, required): 本地图片路径，仅支持 `jpg/jpeg/png`，默认不超过 1 MiB
 
 输出：
 - `url` (string): 文章内可用的图片 URL
@@ -161,7 +176,7 @@ open theme-gallery.html   # macOS
 对应官方接口：`POST /cgi-bin/draft/add`
 
 输入：
-- `access_token` (string, required)
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
 - `articles` (array, required): 至少 1 篇，字段与公众号草稿接口一致，核心字段：
 - `title` (string, required)
 - `content` (string, required): 建议使用 `convert_markdown_to_wechat_html` 生成
@@ -174,7 +189,7 @@ open theme-gallery.html   # macOS
 对应官方接口：`POST /cgi-bin/draft/update`
 
 输入：
-- `access_token` (string, required)
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
 - `media_id` (string, required)
 - `index` (number, optional, default `0`)
 - `article` (object, required): 同 `wechat_draft_add` 单篇文章结构
@@ -192,7 +207,7 @@ open theme-gallery.html   # macOS
 - 顶部一级标题（`# 标题`）会在转换时从正文移除（避免正文重复显示大标题）
 
 输入（核心）：
-- `access_token` (string, required)
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
 - `article_title` (string, optional)：草稿标题。未传时按“首个一级标题（H1）→ 文件名（去扩展名）”自动推断
 - `markdown` 或 `markdown_path` (至少一个)
 
@@ -215,7 +230,7 @@ open theme-gallery.html   # macOS
 对应官方接口：`POST /cgi-bin/draft/batchget`
 
 输入：
-- `access_token` (string, required)
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
 - `offset` (number, optional, default `0`)
 - `count` (number, optional, default `10`, 范围 `1-20`)
 - `no_content` (`0 | 1`, optional, default `0`)
@@ -229,7 +244,7 @@ open theme-gallery.html   # macOS
 对应官方接口：`POST /cgi-bin/draft/delete`
 
 输入：
-- `access_token` (string, required)
+- `access_token` (string, optional): 省略时由服务自动获取并缓存
 - `media_id` (string, required)
 
 输出：
@@ -238,10 +253,10 @@ open theme-gallery.html   # macOS
 
 ## 典型调用流程
 
-前置：`wechat_markdown_to_draft` 也必须先拿到 `access_token`（可通过 `wechat_get_access_token` 获取）。
+前置：配置 `WECHAT_APPID` 和 `WECHAT_APPSECRET`。服务会自动获取和复用 `access_token`。
 
-1. 推荐直接调用 `wechat_markdown_to_draft` 一步完成转换+建草稿（在已持有 `access_token` 的前提下）
-2. 或者使用分步模式：`wechat_get_access_token` → `convert_markdown_to_wechat_html` → `wechat_draft_add`
+1. 推荐直接调用 `wechat_markdown_to_draft` 一步完成转换和建草稿
+2. 或者使用分步模式：`convert_markdown_to_wechat_html` → `wechat_draft_add`
 3. 封面默认自动处理（`title="封面"` 优先；否则首图）；也可手动 `wechat_add_material(type=thumb)` 后在草稿里显式传 `thumb_media_id`
 4. 使用 `wechat_draft_update / wechat_draft_batchget / wechat_draft_delete` 做后续管理
 
@@ -420,4 +435,6 @@ value = text after "="
 
 ```bash
 npm test
+npm run typecheck
+npm run test:coverage
 ```

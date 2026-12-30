@@ -37,32 +37,41 @@ jobs:
       - name: Determine Version
         id: get_version
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
-            VERSION="${{ inputs.version }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG_NAME=${GITHUB_REF#refs/tags/}
             VERSION=${TAG_NAME#v}
           else
             VERSION=$(node -p "require('./package.json').version")
           fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
           echo "Release Version: $VERSION"
 
       - name: Update package.json version
+        env:
+          RELEASE_VERSION: ${{ steps.get_version.outputs.version }}
         run: |
-          node -e "
+          node <<'NODE'
+            const version = process.env.RELEASE_VERSION;
+            if (!version || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Invalid release version: ${version}`);
+            }
             const fs = require('fs');
             const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            pkg.version = '${{ steps.get_version.outputs.version }}';
+            pkg.version = version;
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-          "
-          echo "✅ package.json 版本已更新为: ${{ steps.get_version.outputs.version }}"
+          NODE
+          echo "✅ package.json 版本已更新为: $RELEASE_VERSION"
 
       - name: Quality Check & Tests
         run: |
-          npm run build:check
-          npm test
+          npm run typecheck
+          npm run test:coverage
 
       - name: Build project
         run: npm run build
@@ -72,6 +81,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" > .npmrc
+          trap 'rm -f .npmrc' EXIT
           npm publish --access public --provenance
 
       - name: Create GitHub Release

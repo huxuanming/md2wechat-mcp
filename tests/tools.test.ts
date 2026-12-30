@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,7 @@ vi.mock("../src/browser.js", () => ({
 vi.mock("../src/wechat-api.js", () => apiMocks);
 
 import { handleToolCall, listThemesPayload } from "../src/tools.js";
+import { invalidateManagedAccessToken } from "../src/token-manager.js";
 
 describe("tools", () => {
   beforeEach(() => {
@@ -36,6 +37,12 @@ describe("tools", () => {
     apiMocks.draftBatchGet.mockReset();
     apiMocks.uploadImage.mockReset();
     apiMocks.addMaterial.mockReset();
+  });
+
+  afterEach(() => {
+    delete process.env.WECHAT_APPID;
+    delete process.env.WECHAT_APPSECRET;
+    invalidateManagedAccessToken();
   });
 
   it("returns theme list payload", () => {
@@ -246,13 +253,47 @@ describe("tools", () => {
     expect(result.content[0]?.text).toContain("title and introduction are required");
   });
 
-  it("validates required access_token for wechat_markdown_to_draft", async () => {
+  it("requires environment credentials when access_token is omitted", async () => {
     const result = await handleToolCall("wechat_markdown_to_draft", {
       article_title: "title",
       markdown: "# Hello"
     });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toContain("access_token is required");
+    expect(result.content[0]?.text).toContain("WECHAT_APPID is not set");
+  });
+
+  it("automatically obtains and reuses access_token when omitted", async () => {
+    process.env.WECHAT_APPID = "appid";
+    process.env.WECHAT_APPSECRET = "secret";
+    apiMocks.getAccessToken.mockResolvedValue({ access_token: "managed-token", expires_in: 7200 });
+    apiMocks.draftAdd.mockResolvedValue({ media_id: "draft-managed-token" });
+
+    const first = await handleToolCall("wechat_draft_add", {
+      articles: [{ title: "标题", content: "<article>正文</article>" }]
+    });
+    const second = await handleToolCall("wechat_draft_add", {
+      articles: [{ title: "标题 2", content: "<article>正文 2</article>" }]
+    });
+
+    expect(first.isError).toBeFalsy();
+    expect(second.isError).toBeFalsy();
+    expect(apiMocks.getAccessToken).toHaveBeenCalledTimes(1);
+    expect(apiMocks.draftAdd).toHaveBeenNthCalledWith(1, "managed-token", expect.any(Array));
+    expect(apiMocks.draftAdd).toHaveBeenNthCalledWith(2, "managed-token", expect.any(Array));
+  });
+
+  it("does not expose the cached token unless explicitly requested", async () => {
+    process.env.WECHAT_APPID = "appid";
+    process.env.WECHAT_APPSECRET = "secret";
+    apiMocks.getAccessToken.mockResolvedValue({ access_token: "managed-token", expires_in: 7200 });
+
+    const status = await handleToolCall("wechat_get_access_token", {});
+    const exposed = await handleToolCall("wechat_get_access_token", { include_token: true });
+
+    expect(status.isError).toBeFalsy();
+    expect(status.content[0]?.text).not.toContain("managed-token");
+    expect(exposed.content[0]?.text).toContain("managed-token");
+    expect(apiMocks.getAccessToken).toHaveBeenCalledTimes(1);
   });
 
   it("requires article_title only when no h1 and no markdown_path fallback are available", async () => {
@@ -295,5 +336,16 @@ describe("tools", () => {
     });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("image_info.image_list");
+  });
+
+  it("rejects article fields that exceed WeChat limits", async () => {
+    const result = await handleToolCall("wechat_draft_add", {
+      access_token: "token",
+      articles: [{ title: "x".repeat(33), content: "<article>正文</article>" }]
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("title must be at most 32");
+    expect(apiMocks.draftAdd).not.toHaveBeenCalled();
   });
 });

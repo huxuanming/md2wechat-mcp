@@ -6,7 +6,6 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  getAccessToken,
   draftAdd,
   draftUpdate,
   draftDelete,
@@ -16,6 +15,9 @@ import {
   type WechatArticle,
   type PermanentMaterialType
 } from "./wechat-api.js";
+import { getCachedTokenStatus, getManagedAccessToken, invalidateManagedAccessToken } from "./token-manager.js";
+import { uploadLocalImages } from "./image-upload.js";
+import { MATERIAL_EXTENSION_RULES } from "./file-upload.js";
 
 export type TextContent = { type: "text"; text: string };
 
@@ -23,6 +25,7 @@ export type ToolResult = {
   content: TextContent[];
   isError?: boolean;
   meta?: Record<string, unknown>;
+  structuredContent?: Record<string, unknown>;
 };
 
 export function listThemesPayload(): {
@@ -63,6 +66,23 @@ function validateMarkdownPath(path: unknown): path is string {
 
 function validateCachePath(path: unknown): path is string {
   return typeof path === "string" && path.trim().length > 0;
+}
+
+async function resolveAccessToken(args: Record<string, unknown>): Promise<{ accessToken: string } | ToolResult> {
+  const explicitToken = typeof args.access_token === "string" ? args.access_token.trim() : "";
+  if (explicitToken) {
+    return { accessToken: explicitToken };
+  }
+
+  try {
+    const managed = await getManagedAccessToken();
+    return { accessToken: managed.access_token };
+  } catch (error) {
+    return {
+      content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+      isError: true
+    };
+  }
 }
 
 function getFileExtension(inputPath: string): string {
@@ -364,7 +384,7 @@ function replaceMarkdownImageSources(markdown: string, srcMap: Map<string, strin
   return out;
 }
 
-function rewriteLocalMarkdownImageSources(markdown: string, baseDir: string): string {
+export function rewriteLocalMarkdownImageSources(markdown: string, baseDir: string): string {
   const rewritten = new Map<string, string>();
 
   for (const token of parseMarkdownImageTokens(markdown)) {
@@ -384,19 +404,17 @@ async function uploadLocalImageSourcesInHtml(
   accessToken: string,
   baseDir: string
 ): Promise<{ html: string; uploadedCount: number }> {
-  const uploadErrors: string[] = [];
-  const uploadCache = new Map<string, string>();
-  let uploadedCount = 0;
-
   const imgTags = [...html.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)[^>]*>/giu)];
   if (imgTags.length === 0) {
-    return { html, uploadedCount };
+    return { html, uploadedCount: 0 };
   }
 
   const replacements = new Map<string, string>();
+  const sourceAttributes = new Map<string, string>();
+  const tasks: Array<{ key: string; filePath: string }> = [];
   for (const match of imgTags) {
     const imgTag = match[0];
-    if (replacements.has(imgTag)) {
+    if (sourceAttributes.has(imgTag)) {
       continue;
     }
     const srcMatch = imgTag.match(/src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/iu);
@@ -412,25 +430,23 @@ async function uploadLocalImageSourcesInHtml(
       continue;
     }
 
-    const cached = uploadCache.get(normalizedSrc);
-    if (cached) {
-      replacements.set(imgTag, imgTag.replace(srcMatch[0], `src="${cached}"`));
-      continue;
-    }
-
     const absPath = normalizedSrc.startsWith("/") ? normalizedSrc : resolve(baseDir, normalizedSrc);
-    try {
-      const uploaded = await uploadImage(accessToken, absPath);
-      uploadCache.set(normalizedSrc, uploaded.url);
-      uploadedCount += 1;
-      replacements.set(imgTag, imgTag.replace(srcMatch[0], `src="${uploaded.url}"`));
-    } catch (error) {
-      uploadErrors.push(`${normalizedSrc}: ${(error as Error).message}`);
-    }
+    sourceAttributes.set(imgTag, srcMatch[0]);
+    tasks.push({ key: normalizedSrc, filePath: absPath });
   }
 
-  if (uploadErrors.length > 0) {
-    throw new Error(`Image upload failed:\n${uploadErrors.join("\n")}`);
+  const uploaded = await uploadLocalImages(tasks, async (filePath) => (await uploadImage(accessToken, filePath)).url);
+  if (uploaded.errors.length > 0) {
+    throw new Error(`Image upload failed:\n${uploaded.errors.map((error) => `${error.key}: ${error.message}`).join("\n")}`);
+  }
+
+  for (const [imgTag, sourceAttribute] of sourceAttributes) {
+    const normalizedSrc = imgTag.match(/src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/iu);
+    const rawSrc = normalizedSrc?.[1] ?? normalizedSrc?.[2] ?? normalizedSrc?.[3];
+    const url = rawSrc ? uploaded.urls.get(rawSrc.trim()) : undefined;
+    if (url) {
+      replacements.set(imgTag, imgTag.replace(sourceAttribute, `src="${url}"`));
+    }
   }
 
   let rewrittenHtml = html;
@@ -438,7 +454,7 @@ async function uploadLocalImageSourcesInHtml(
     rewrittenHtml = rewrittenHtml.split(before).join(after);
   }
 
-  return { html: rewrittenHtml, uploadedCount };
+  return { html: rewrittenHtml, uploadedCount: uploaded.urls.size };
 }
 
 function removeLeadingHtmlH1(html: string): string {
@@ -569,7 +585,7 @@ async function resolveMarkdownSource(args: Record<string, unknown>): Promise<{ m
       return { markdown, markdownPath };
     } catch (error) {
       return {
-        content: [{ type: "text", text: `Failed to read markdown_path: ${(error as Error).message}` }],
+        content: [{ type: "text", text: `Failed to read markdown_path: ${errorMessage(error)}` }],
         isError: true
       };
     }
@@ -581,23 +597,81 @@ async function resolveMarkdownSource(args: Record<string, unknown>): Promise<{ m
   };
 }
 
-function isToolResult(value: ToolResult | { markdown: string; markdownPath?: string }): value is ToolResult {
-  return "content" in value;
+function isToolResult(value: unknown): value is ToolResult {
+  return typeof value === "object" && value !== null && "content" in value;
 }
 
 const PERMANENT_MATERIAL_TYPES: PermanentMaterialType[] = ["image", "voice", "video", "thumb"];
+const draftThumbCache = new Map<string, string>();
 
-const MATERIAL_EXTENSION_RULES: Record<PermanentMaterialType, string[]> = {
-  image: ["bmp", "png", "jpeg", "jpg", "gif"],
-  voice: ["mp3", "wma", "wav", "amr"],
-  video: ["mp4"],
-  thumb: ["jpg", "jpeg"]
-};
+function validateArticlePayload(article: unknown): string | undefined {
+  if (!article || typeof article !== "object") {
+    return "article must be an object.";
+  }
+  const value = article as Record<string, unknown>;
+  const limits: Array<[string, number]> = [
+    ["title", 32],
+    ["author", 16],
+    ["digest", 128],
+    ["content", 20000],
+    ["content_source_url", 1024]
+  ];
+  for (const [field, maxLength] of limits) {
+    if (value[field] !== undefined && typeof value[field] !== "string") {
+      return `${field} must be a string.`;
+    }
+    if (typeof value[field] === "string" && value[field].length > maxLength) {
+      return `${field} must be at most ${maxLength} characters.`;
+    }
+  }
+
+  if (value.article_type === "newspic") {
+    const imageList = (value.image_info as { image_list?: unknown } | undefined)?.image_list;
+    if (!Array.isArray(imageList) || imageList.length < 1 || imageList.length > 20) {
+      return "article_type=newspic requires image_info.image_list with 1 to 20 items.";
+    }
+    if (imageList.some((item) => !item || typeof item !== "object" || typeof (item as Record<string, unknown>).image_media_id !== "string")) {
+      return "image_info.image_list items require image_media_id strings.";
+    }
+  }
+
+  return undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatToolError(error: unknown, accessToken?: string): string {
+  const isWechatError = typeof error === "object" && error !== null && (error as { name?: unknown }).name === "WechatApiError";
+  if (isWechatError) {
+    const apiError = error as {
+      message: string;
+      kind?: string;
+      httpStatus?: number;
+      errcode?: number;
+      requestId?: string;
+    };
+    if (apiError.errcode === 40001 || apiError.errcode === 40014 || apiError.errcode === 42001) {
+      invalidateManagedAccessToken(accessToken);
+    }
+    const details = [
+      apiError.kind,
+      apiError.httpStatus ? `HTTP ${apiError.httpStatus}` : undefined,
+      apiError.errcode ? `errcode ${apiError.errcode}` : undefined,
+      apiError.requestId ? `request ${apiError.requestId}` : undefined
+    ].filter(Boolean).join(", ");
+    return details ? `${apiError.message} (${details})` : apiError.message;
+  }
+  return errorMessage(error);
+}
 
 export async function handleToolCall(name: string, args: Record<string, unknown>): Promise<ToolResult> {
   if (name === "list_wechat_themes") {
+    const payload = listThemesPayload();
     return {
-      content: [{ type: "text", text: JSON.stringify(listThemesPayload(), null, 2) }]
+      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+      structuredContent: payload
     };
   }
 
@@ -619,7 +693,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         markdown = await readFile(markdownPath, "utf8");
       } catch (error) {
         return {
-          content: [{ type: "text", text: `Failed to read markdown_path: ${(error as Error).message}` }],
+          content: [{ type: "text", text: `Failed to read markdown_path: ${errorMessage(error)}` }],
           isError: true
         };
       }
@@ -656,27 +730,19 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
 
     // Upload local images if access_token is provided
     if (accessToken) {
-      const uploadErrors: string[] = [];
-      const uploadCache = new Map<string, string>();
       const imageTokens = parseMarkdownImageTokens(markdown);
+      const imageTasks = imageTokens
+        .filter((token) => token.src && !isRemoteUrl(token.src) && !/^data:/iu.test(token.src))
+        .map((token) => ({
+          key: token.src,
+          filePath: token.src.startsWith("/") ? token.src : resolve(baseDir, token.src)
+        }));
+      const uploaded = await uploadLocalImages(imageTasks, async (filePath) => (await uploadImage(accessToken, filePath)).url);
+      markdown = replaceMarkdownImageSources(markdown, uploaded.urls);
 
-      for (const token of imageTokens) {
-        const rawPath = token.src;
-        if (!rawPath || uploadCache.has(rawPath) || isRemoteUrl(rawPath)) continue;
-        const absPath = rawPath.startsWith("/") ? rawPath : resolve(baseDir, rawPath);
-        try {
-          const result = await uploadImage(accessToken, absPath);
-          uploadCache.set(rawPath, result.url);
-        } catch (error) {
-          uploadErrors.push(`${rawPath}: ${(error as Error).message}`);
-        }
-      }
-
-      markdown = replaceMarkdownImageSources(markdown, uploadCache);
-
-      if (uploadErrors.length > 0) {
+      if (uploaded.errors.length > 0) {
         return {
-          content: [{ type: "text", text: `Image upload failed:\n${uploadErrors.join("\n")}` }],
+          content: [{ type: "text", text: `Image upload failed:\n${uploaded.errors.map((error) => `${error.key}: ${error.message}`).join("\n")}` }],
           isError: true
         };
       }
@@ -696,7 +762,8 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         { type: "text", text: html },
         { type: "text", text: visibleMetaLines.join("\n") }
       ],
-      meta: { cacheHtmlPath: savedPath }
+      meta: { cacheHtmlPath: savedPath },
+      structuredContent: { html, cacheHtmlPath: savedPath }
     };
   }
 
@@ -714,7 +781,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       await openFileInBrowser(openedPath);
     } catch (error) {
       return {
-        content: [{ type: "text", text: `Browser open failed: ${(error as Error).message}` }],
+        content: [{ type: "text", text: `Browser open failed: ${errorMessage(error)}` }],
         isError: true,
         meta: { cacheHtmlPath: openedPath }
       };
@@ -727,55 +794,65 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
           text: JSON.stringify({ ok: true, opened: true, cacheHtmlPath: openedPath })
         }
       ],
-      meta: { cacheHtmlPath: openedPath }
+      meta: { cacheHtmlPath: openedPath },
+      structuredContent: { ok: true, opened: true, cacheHtmlPath: openedPath }
     };
   }
 
   if (name === "wechat_get_access_token") {
-    const appid = process.env.WECHAT_APPID;
-    const secret = process.env.WECHAT_APPSECRET;
-    if (!appid) {
-      return { content: [{ type: "text", text: "Environment variable WECHAT_APPID is not set." }], isError: true };
-    }
-    if (!secret) {
-      return { content: [{ type: "text", text: "Environment variable WECHAT_APPSECRET is not set." }], isError: true };
-    }
     try {
-      const result = await getAccessToken(appid, secret);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      const result = await getManagedAccessToken();
+      const includeToken = args.include_token === true;
+      const payload = includeToken
+        ? result
+        : {
+            ...getCachedTokenStatus(),
+            expires_in: result.expires_in,
+            cached: result.cached
+          };
+      return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], structuredContent: payload };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true };
     }
   }
 
   if (name === "wechat_draft_add") {
-    const accessToken = args.access_token;
-    const articles = args.articles;
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
     }
+    const { accessToken } = accessTokenResult;
+    const articles = args.articles;
     if (!Array.isArray(articles) || articles.length === 0) {
       return { content: [{ type: "text", text: "articles must be a non-empty array." }], isError: true };
     }
-    const missingImageInfo = articles.some(
-      (article: Record<string, unknown>) => article.article_type === "newspic" && !Array.isArray((article.image_info as { image_list?: unknown } | undefined)?.image_list)
-    );
-    if (missingImageInfo) {
+    const invalidArticle = articles.map((article) => validateArticlePayload(article)).find((message): message is string => Boolean(message));
+    if (invalidArticle) {
       return {
-        content: [{ type: "text", text: "article_type=newspic requires image_info.image_list (array of { image_media_id }, max 20)." }],
+        content: [{ type: "text", text: invalidArticle }],
         isError: true
       };
     }
     try {
       const result = await draftAdd(accessToken, articles as WechatArticle[]);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      if (articles.length === 1) {
+        const thumbMediaId = (articles[0] as Record<string, unknown>).thumb_media_id;
+        if (typeof thumbMediaId === "string" && thumbMediaId) {
+          draftThumbCache.set(result.media_id, thumbMediaId);
+        }
+      }
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 
   if (name === "wechat_markdown_to_draft") {
-    const accessToken = args.access_token;
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
+    }
+    const { accessToken } = accessTokenResult;
     const rawArticleTitle = args.article_title;
     const author = typeof args.author === "string" ? args.author : undefined;
     const digest = typeof args.digest === "string" ? args.digest : undefined;
@@ -784,9 +861,6 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
     const needOpenComment = args.need_open_comment;
     const onlyFansCanComment = args.only_fans_can_comment;
 
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
-    }
     if (needOpenComment !== undefined && needOpenComment !== 0 && needOpenComment !== 1) {
       return { content: [{ type: "text", text: "need_open_comment must be 0 or 1." }], isError: true };
     }
@@ -814,6 +888,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
 
     let designatedCoverMediaId: string | undefined;
     let firstImageCoverMediaId: string | undefined;
+    let coverWarning: string | undefined;
 
     if (!thumbMediaIdInput) {
       const designatedCoverToken = imageTokens.find((token) => token.title?.trim() === "封面");
@@ -826,7 +901,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             designatedCoverMediaId = coverResult.media_id;
             markdownForConvert = removeMarkdownSlice(markdownForConvert, designatedCoverToken.start, designatedCoverToken.end);
           } catch (error) {
-            return { content: [{ type: "text", text: `Cover upload failed: ${(error as Error).message}` }], isError: true };
+            return { content: [{ type: "text", text: `Cover upload failed: ${formatToolError(error, accessToken)}` }], isError: true };
           }
         }
       }
@@ -840,8 +915,9 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             try {
               const firstResult = await addMaterial(accessToken, "thumb", firstPath);
               firstImageCoverMediaId = firstResult.media_id;
-            } catch {
+            } catch (error) {
               firstImageCoverMediaId = undefined;
+              coverWarning = `Automatic cover upload skipped: ${formatToolError(error, accessToken)}`;
             }
           }
         }
@@ -882,30 +958,46 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       ...(onlyFansCanComment === 0 || onlyFansCanComment === 1 ? { only_fans_can_comment: onlyFansCanComment } : {})
     };
 
+    const articleError = validateArticlePayload(article);
+    if (articleError) {
+      return { content: [{ type: "text", text: articleError }], isError: true };
+    }
+
     try {
       const draftResult = await draftAdd(accessToken, [article]);
+      if (finalThumbMediaId) {
+        draftThumbCache.set(draftResult.media_id, finalThumbMediaId);
+      }
       return {
         content: [{ type: "text", text: JSON.stringify(draftResult, null, 2) }],
         meta: {
           mediaId: draftResult.media_id,
           cacheHtmlPath: convertResult.meta?.cacheHtmlPath,
-          ...(finalThumbMediaId ? { thumbMediaId: finalThumbMediaId } : {})
+          ...(finalThumbMediaId ? { thumbMediaId: finalThumbMediaId } : {}),
+          ...(coverWarning ? { warning: coverWarning } : {})
+        },
+        structuredContent: {
+          media_id: draftResult.media_id,
+          ...(convertResult.meta?.cacheHtmlPath ? { cacheHtmlPath: convertResult.meta.cacheHtmlPath } : {}),
+          ...(finalThumbMediaId ? { thumbMediaId: finalThumbMediaId } : {}),
+          ...(coverWarning ? { warning: coverWarning } : {})
         }
       };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 
   if (name === "wechat_draft_update") {
-    const accessToken = args.access_token;
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
+    }
+    const { accessToken } = accessTokenResult;
     const mediaId = args.media_id;
     const index = args.index ?? 0;
     const article = args.article;
     const baseDirArg = args.base_dir;
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
-    }
     if (typeof mediaId !== "string" || !mediaId.trim()) {
       return { content: [{ type: "text", text: "media_id is required." }], isError: true };
     }
@@ -915,9 +1007,20 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
     if (typeof article !== "object" || article === null) {
       return { content: [{ type: "text", text: "article is required." }], isError: true };
     }
+    const articleError = validateArticlePayload(article);
+    if (articleError) {
+      return { content: [{ type: "text", text: articleError }], isError: true };
+    }
 
     const baseDir = typeof baseDirArg === "string" && baseDirArg.trim() ? baseDirArg.trim() : process.cwd();
     const articleToUpdate: WechatArticle = { ...(article as WechatArticle) };
+
+    if (!articleToUpdate.thumb_media_id) {
+      const cachedThumbMediaId = draftThumbCache.get(mediaId);
+      if (cachedThumbMediaId) {
+        articleToUpdate.thumb_media_id = cachedThumbMediaId;
+      }
+    }
 
     if (!articleToUpdate.thumb_media_id) {
       try {
@@ -948,23 +1051,27 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         const replaced = await uploadLocalImageSourcesInHtml(sanitizedHtml, accessToken, baseDir);
         articleToUpdate.content = replaced.html;
       } catch (error) {
-        return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+        return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
       }
     }
     try {
       const result = await draftUpdate(accessToken, mediaId, index, articleToUpdate);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      if (articleToUpdate.thumb_media_id) {
+        draftThumbCache.set(mediaId, articleToUpdate.thumb_media_id);
+      }
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 
   if (name === "wechat_upload_image") {
-    const accessToken = args.access_token;
-    const filePath = args.file_path;
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
     }
+    const { accessToken } = accessTokenResult;
+    const filePath = args.file_path;
     if (typeof filePath !== "string" || !filePath.trim()) {
       return { content: [{ type: "text", text: "file_path is required." }], isError: true };
     }
@@ -974,22 +1081,23 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
     }
     try {
       const result = await uploadImage(accessToken, filePath);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 
   if (name === "wechat_add_material") {
-    const accessToken = args.access_token;
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
+    }
+    const { accessToken } = accessTokenResult;
     const type = args.type;
     const filePath = args.file_path;
     const title = typeof args.title === "string" ? args.title.trim() : undefined;
     const introduction = typeof args.introduction === "string" ? args.introduction.trim() : undefined;
 
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
-    }
     if (typeof type !== "string" || !PERMANENT_MATERIAL_TYPES.includes(type as PermanentMaterialType)) {
       return { content: [{ type: "text", text: "type must be one of: image, voice, video, thumb." }], isError: true };
     }
@@ -1015,20 +1123,24 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
 
     try {
       const result = await addMaterial(accessToken, type as PermanentMaterialType, filePath, title || introduction ? { title, introduction } : undefined);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: { media_id: result.media_id, ...(result.url ? { url: result.url } : {}) }
+      };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 
   if (name === "wechat_draft_batchget") {
-    const accessToken = args.access_token;
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
+    }
+    const { accessToken } = accessTokenResult;
     const offset = args.offset ?? 0;
     const count = args.count ?? 10;
     const noContent = args.no_content ?? 0;
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
-    }
     if (typeof offset !== "number" || typeof count !== "number") {
       return { content: [{ type: "text", text: "offset and count must be numbers." }], isError: true };
     }
@@ -1037,26 +1149,31 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
     }
     try {
       const result = await draftBatchGet(accessToken, offset, count, noContent as 0 | 1);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: { total_count: result.total_count, item_count: result.item_count, item: result.item }
+      };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 
   if (name === "wechat_draft_delete") {
-    const accessToken = args.access_token;
-    const mediaId = args.media_id;
-    if (typeof accessToken !== "string" || !accessToken.trim()) {
-      return { content: [{ type: "text", text: "access_token is required." }], isError: true };
+    const accessTokenResult = await resolveAccessToken(args);
+    if (isToolResult(accessTokenResult)) {
+      return accessTokenResult;
     }
+    const { accessToken } = accessTokenResult;
+    const mediaId = args.media_id;
     if (typeof mediaId !== "string" || !mediaId.trim()) {
       return { content: [{ type: "text", text: "media_id is required." }], isError: true };
     }
     try {
       const result = await draftDelete(accessToken, mediaId);
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      draftThumbCache.delete(mediaId);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
     } catch (error) {
-      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+      return { content: [{ type: "text", text: formatToolError(error, accessToken) }], isError: true };
     }
   }
 

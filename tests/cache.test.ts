@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +8,8 @@ const touched: string[] = [];
 
 afterEach(() => {
   delete process.env.WECHAT_MCP_CACHE_DIR;
+  delete process.env.WECHAT_MCP_CACHE_MAX_FILES;
+  delete process.env.WECHAT_MCP_CACHE_MAX_AGE_MS;
   for (const p of touched.splice(0, touched.length)) {
     rmSync(p, { recursive: true, force: true });
   }
@@ -41,5 +43,42 @@ describe("ensureCacheDir", () => {
     expect(first).not.toBe(second);
     expect(existsSync(first)).toBe(true);
     expect(existsSync(second)).toBe(true);
+  });
+
+  it("keeps cache files private and prunes old files", () => {
+    const custom = mkdtempSync(join(tmpdir(), "wechat-mcp-retention-"));
+    touched.push(custom);
+    process.env.WECHAT_MCP_CACHE_DIR = custom;
+    process.env.WECHAT_MCP_CACHE_MAX_FILES = "1";
+    process.env.WECHAT_MCP_CACHE_MAX_AGE_MS = "1000";
+
+    const oldPath = join(custom, "wechat-old.html");
+    writeFileSync(oldPath, "old", "utf8");
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(oldPath, oldTime, oldTime);
+
+    const currentPath = saveHtmlCache("<article>current</article>");
+    const cacheFiles = readdirSync(custom).filter((name) => name.endsWith(".html"));
+
+    expect(cacheFiles).toHaveLength(1);
+    expect(currentPath.startsWith(custom)).toBe(true);
+    expect(existsSync(oldPath)).toBe(false);
+    expect(statSync(currentPath).mode & 0o777).toBe(0o600);
+  });
+
+  it("removes stale temporary files left by an interrupted write", () => {
+    const custom = mkdtempSync(join(tmpdir(), "wechat-mcp-temp-cleanup-"));
+    touched.push(custom);
+    process.env.WECHAT_MCP_CACHE_DIR = custom;
+    process.env.WECHAT_MCP_CACHE_MAX_AGE_MS = "1000";
+
+    const staleTemp = join(custom, "wechat-interrupted.html.123e4567-e89b-12d3-a456-426614174000.tmp");
+    writeFileSync(staleTemp, "partial", "utf8");
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(staleTemp, oldTime, oldTime);
+
+    saveHtmlCache("<article>current</article>");
+
+    expect(existsSync(staleTemp)).toBe(false);
   });
 });
