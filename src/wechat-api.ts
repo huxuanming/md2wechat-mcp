@@ -1,6 +1,7 @@
 import { openAsBlob } from "node:fs";
 import { basename } from "node:path";
 import { validateUploadFile } from "./file-upload.js";
+import { debugLog } from "./debug.js";
 
 const WECHAT_BASE = "https://api.weixin.qq.com";
 const DEFAULT_WECHAT_TIMEOUT_MS = 15000;
@@ -91,6 +92,7 @@ async function wechatFetch<T>(url: string, options?: RequestInit, allowRetry = f
         { kind: isTimeout ? "timeout" : "network", retryable: true }
       );
       if (allowRetry && apiError.retryable && attempt < MAX_SAFE_RETRIES) {
+        debugLog("wechat.retry", { attempt: attempt + 1, reason: apiError.kind });
         await wait(250 * 2 ** attempt);
         continue;
       }
@@ -109,6 +111,7 @@ async function wechatFetch<T>(url: string, options?: RequestInit, allowRetry = f
         { kind: "network", retryable: true, httpStatus: res.status, requestId }
       );
       if (allowRetry && attempt < MAX_SAFE_RETRIES) {
+        debugLog("wechat.retry", { attempt: attempt + 1, reason: apiError.kind, http_status: res.status });
         await wait(250 * 2 ** attempt);
         continue;
       }
@@ -128,6 +131,7 @@ async function wechatFetch<T>(url: string, options?: RequestInit, allowRetry = f
         }
       );
       if (allowRetry && apiError.retryable && attempt < MAX_SAFE_RETRIES) {
+        debugLog("wechat.retry", { attempt: attempt + 1, reason: apiError.kind, http_status: res.status });
         await wait(250 * 2 ** attempt);
         continue;
       }
@@ -142,6 +146,7 @@ async function wechatFetch<T>(url: string, options?: RequestInit, allowRetry = f
         requestId
       });
       if (allowRetry && apiError.retryable && attempt < MAX_SAFE_RETRIES) {
+        debugLog("wechat.retry", { attempt: attempt + 1, reason: apiError.kind, http_status: res.status });
         await wait(250 * 2 ** attempt);
         continue;
       }

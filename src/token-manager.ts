@@ -1,4 +1,5 @@
 import { getAccessToken } from "./wechat-api.js";
+import { debugLog } from "./debug.js";
 
 const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
 
@@ -60,6 +61,7 @@ export async function getManagedAccessToken(): Promise<{ access_token: string; e
   const secretFingerprint = fingerprintSecret(secret);
 
   if (cachedToken && isUsableToken(cachedToken, appId, secretFingerprint)) {
+    debugLog("token.cache", { hit: true });
     return {
       access_token: cachedToken.value,
       expires_in: Math.max(0, Math.ceil((cachedToken.expiresAt - Date.now()) / 1000)),
@@ -68,6 +70,7 @@ export async function getManagedAccessToken(): Promise<{ access_token: string; e
   }
 
   if (!pendingRequest || pendingRequest.appId !== appId || pendingRequest.secretFingerprint !== secretFingerprint) {
+    debugLog("token.cache", { hit: false, deduplicated: false });
     const promise = requestToken(appId, secret, secretFingerprint).then((token) => {
       const currentAppId = process.env.WECHAT_APPID?.trim();
       const currentSecret = process.env.WECHAT_APPSECRET?.trim();
@@ -77,6 +80,8 @@ export async function getManagedAccessToken(): Promise<{ access_token: string; e
       return token;
     });
     pendingRequest = { appId, secretFingerprint, promise };
+  } else {
+    debugLog("token.cache", { hit: false, deduplicated: true });
   }
   const request = pendingRequest.promise;
 

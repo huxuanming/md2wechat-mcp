@@ -6,7 +6,7 @@ import { Command } from "commander";
 import { parseMarkdown } from "./markdown.js";
 import { saveHtmlCache } from "./cache.js";
 import { THEME_NAMES } from "./themes.js";
-import { rewriteLocalMarkdownImageSources } from "./tools.js";
+import { rewriteLocalMarkdownImageSources } from "./markdown-images.js";
 
 function validateTheme(theme: string): string {
   if (THEME_NAMES.includes(theme)) {

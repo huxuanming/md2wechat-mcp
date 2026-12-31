@@ -28,7 +28,7 @@ describe("server", () => {
 
   it("includes fallback instruction for clients without meta visibility", () => {
     const root = resolve(import.meta.dirname, "..");
-    const source = readFileSync(resolve(root, "src", "server.ts"), "utf8");
+    const source = readFileSync(resolve(root, "src", "server-instructions.ts"), "utf8");
 
     expect(source).toContain("content[1].text");
     expect(source).toContain("cacheHtmlPath=");

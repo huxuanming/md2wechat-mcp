@@ -29,3 +29,6 @@ jobs:
 
       - name: Build package
         run: npm run build
+
+      - name: Smoke test packed package
+        run: node scripts/package-smoke.mjs

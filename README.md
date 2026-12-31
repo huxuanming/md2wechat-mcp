@@ -26,6 +26,9 @@
 - `WECHAT_MCP_CACHE_MAX_AGE_MS`：缓存最长保留时间，默认 7 天。
 - `WECHAT_MCP_MAX_INLINE_IMAGE_BYTES`：文章内图片大小上限，默认 1 MiB。
 - `WECHAT_MCP_MAX_MATERIAL_BYTES`：永久素材大小上限，默认 100 MiB。
+- `WECHAT_MCP_DRAFT_THUMB_CACHE_TTL_MS`：草稿封面缓存有效期，默认 24 小时。
+- `WECHAT_MCP_DRAFT_THUMB_CACHE_MAX_ENTRIES`：草稿封面缓存最大条数，默认 `1000`。
+- `WECHAT_MCP_DEBUG`：设为 `1`、`true` 或 `yes` 后向 stderr 输出脱敏调试日志。
 
 缓存文件只允许当前用户读写。文章内容可能包含隐私信息，请避免把缓存目录放在共享目录。
 
